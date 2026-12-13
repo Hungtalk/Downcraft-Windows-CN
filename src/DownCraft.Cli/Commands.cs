@@ -43,14 +43,20 @@ internal static class Commands
         var loader = ParseLoader(parser.Value("loader", "l", "modloader"));
         var loaderVersion = parser.Value("loader-version", "lv", "loaderVersion");
         var version = parser.Positionals.Count > 0 ? parser.Positionals[0] : null;
+        var channel = ResolveChannel(parser);
 
         if (string.IsNullOrWhiteSpace(version) || version.Equals("latest", StringComparison.OrdinalIgnoreCase))
         {
             var catalogService = new MinecraftCatalog(catalog);
             var manifest = await catalogService.GetManifestAsync(null, false, reporter, cancellationToken);
-            version = manifest.Latest.Release
-                ?? throw new InstallFailedException("无法从版本清单确定最新正式版，请显式指定版本号");
-            reporter.Info($"未指定版本，使用最新正式版 {version}");
+            version = VersionChannels.Latest(manifest, channel)
+                ?? throw new InstallFailedException(
+                    $"版本清单中没有{VersionChannels.DisplayName(channel)}的版本，请显式指定版本号（downcraft list --channel {VersionChannels.CliName(channel)}）");
+            reporter.Info($"未指定版本，使用{VersionChannels.DisplayName(channel)}最新版 {version}");
+        }
+        else if (channel != VersionChannel.All)
+        {
+            await WarnChannelMismatchAsync(version!, channel, catalog, reporter, cancellationToken);
         }
 
         var loaderName = loader == LoaderKind.Vanilla ? "原版" : loader.ToString();
@@ -156,23 +162,26 @@ internal static class Commands
         var service = new MinecraftCatalog(catalog);
         var manifest = await service.GetManifestAsync(null, parser.Has("refresh"), reporter, cancellationToken);
 
-        var type = parser.Has("all") ? "all" : parser.Has("snapshot") ? "snapshot" : "release";
+        var channel = ResolveChannel(parser);
         var search = parser.Value("search", "q");
         var limit = parser.IntValue(20, "limit", "n");
 
-        var versions = manifest.Versions
-            .Where(v => type == "all" || string.Equals(v.Type, type, StringComparison.OrdinalIgnoreCase))
+        var matching = VersionChannels.Filter(manifest.Versions, channel);
+        var versions = matching
             .Where(v => search is null || v.Id.Contains(search, StringComparison.OrdinalIgnoreCase))
             .Take(limit <= 0 ? int.MaxValue : limit)
             .ToList();
 
-        Console.WriteLine($"版本清单共 {manifest.Versions.Count} 个版本（显示 {versions.Count} 个，类型 {type}）");
-        Console.WriteLine($"{"版本",-26}{"类型",-12}{"发布时间",-22}");
+        Console.WriteLine($"版本清单共 {manifest.Versions.Count} 个版本（{VersionChannels.DescribeCounts(manifest)}）");
+        Console.WriteLine($"当前类型：{VersionChannels.DisplayName(channel)}，共 {matching.Count} 个{(versions.Count < matching.Count ? $"，显示前 {versions.Count} 个" : string.Empty)}");
+        var latest = VersionChannels.Latest(manifest, channel);
+        Console.WriteLine($"{"版本",-28}{"类型",-14}{"发布时间",-22}");
         foreach (var version in versions)
         {
-            var marker = string.Equals(version.Id, manifest.Latest.Release, StringComparison.OrdinalIgnoreCase) ? " ★最新" : string.Empty;
+            var marker = string.Equals(version.Id, latest, StringComparison.OrdinalIgnoreCase) ? " ★最新" : string.Empty;
             var released = version.ReleaseTime?.ToLocalTime().ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture) ?? "-";
-            Console.WriteLine($"{version.Id,-26}{(version.Type + marker),-12}{released,-22}");
+            var label = VersionChannels.DisplayName(VersionChannels.Classify(version));
+            Console.WriteLine($"{version.Id,-28}{(label + marker),-14}{released,-22}");
         }
 
         return Program.ExitOk;
@@ -384,6 +393,103 @@ internal static class Commands
         }
     }
 
+    // ------------------------------------------------------------------ launchers
+
+    /// <summary>
+    /// Read-only scan of the launchers installed for this user and the <c>.minecraft</c> folders
+    /// they use, so the installer can suggest a directory instead of making the user hunt for it.
+    /// </summary>
+    public static async Task<int> LaunchersAsync(ArgParser parser, CancellationToken cancellationToken)
+    {
+        var scan = await new LauncherDetector().DetectAsync(cancellationToken);
+
+        if (parser.Has("json"))
+        {
+            var payload = new
+            {
+                launchers = scan.Launchers.Select(l => new
+                {
+                    kind = l.Kind.ToString(),
+                    name = l.DisplayName,
+                    executable = l.ExecutablePath,
+                    dataDirectory = l.DataDirectory,
+                    evidence = l.Evidence,
+                }),
+                gameDirectories = scan.GameDirectories.Select(d => new
+                {
+                    path = d.Path,
+                    launcher = d.LauncherName,
+                    exists = d.Exists,
+                    recommended = d.Recommended,
+                    note = d.Note,
+                }),
+                javaPaths = scan.JavaPaths,
+                notes = scan.Notes,
+            };
+
+            Console.WriteLine(JsonSerializer.Serialize(payload, JsonOutput));
+            return Program.ExitOk;
+        }
+
+        Console.WriteLine($"扫描了 {scan.ScannedLocations} 个位置，检测到 {scan.Launchers.Count} 个启动器（只读，未修改任何文件）");
+        if (scan.Launchers.Count == 0)
+        {
+            Console.WriteLine("没有检测到已知启动器。可以手动指定目录：downcraft install 1.20.1 -d \"D:\\Games\\.minecraft\"");
+        }
+        else
+        {
+            Console.WriteLine();
+            Console.WriteLine("检测到的启动器：");
+            foreach (var launcher in scan.Launchers)
+            {
+                var location = launcher.ExecutablePath ?? launcher.DataDirectory ?? launcher.Evidence;
+                Console.WriteLine($"  {launcher.DisplayName}：{location}");
+            }
+        }
+
+        var suggestions = scan.GameDirectories.Where(d => d.Recommended).ToList();
+        if (suggestions.Count > 0)
+        {
+            Console.WriteLine();
+            Console.WriteLine("建议的安装目录（可直接用于 -d/--dir）：");
+            foreach (var directory in suggestions)
+            {
+                var state = directory.Exists ? "[存在]" : "[将新建]";
+                Console.WriteLine($"  {state} {directory.Path}");
+                Console.WriteLine($"         来源：{directory.LauncherName}：{directory.Note}");
+            }
+        }
+
+        var optional = scan.GameDirectories.Where(d => !d.Recommended).ToList();
+        if (optional.Count > 0)
+        {
+            Console.WriteLine();
+            Console.WriteLine("检测到但需要启动器配合的目录：");
+            foreach (var directory in optional.Take(10))
+            {
+                Console.WriteLine($"  {directory.Path}");
+                Console.WriteLine($"         {directory.LauncherName}：{directory.Note}");
+            }
+        }
+
+        if (scan.JavaPaths.Count > 0)
+        {
+            Console.WriteLine();
+            Console.WriteLine("启动器配置里记录的 Java：");
+            foreach (var javaPath in scan.JavaPaths)
+            {
+                Console.WriteLine($"  {javaPath}");
+            }
+        }
+
+        foreach (var note in scan.Notes)
+        {
+            Console.WriteLine($"  提示：{note}");
+        }
+
+        return Program.ExitOk;
+    }
+
     // ------------------------------------------------------------------ java
 
     public static async Task<int> JavaAsync(ArgParser parser, CancellationToken cancellationToken)
@@ -409,6 +515,39 @@ internal static class Commands
                 Console.WriteLine($"  {name,-26} Java {major,-3} {released}");
             }
 
+            return Program.ExitOk;
+        }
+
+        var matchVersion = parser.Value("for", "match");
+        if (!string.IsNullOrWhiteSpace(matchVersion))
+        {
+            var meta = await new MinecraftCatalog(catalog)
+                .GetVersionMetaAsync(matchVersion!, reporter: reporter, cancellationToken: cancellationToken);
+            if (meta is null)
+            {
+                Console.Error.WriteLine($"版本清单中没有 “{matchVersion}”。");
+                return Program.ExitUsage;
+            }
+
+            var required = JavaScanner.RequiredMajor(meta);
+            var installed = await manager.DetectAllAsync(8, cancellationToken);
+            Console.WriteLine($"Minecraft {matchVersion} 需要 Java {required}+（来自版本 JSON 的 javaVersion）");
+            if (installed.Count == 0)
+            {
+                Console.WriteLine($"没有检测到 Java。可以运行 “downcraft java --install {required}” 下载 Mojang 运行时。");
+                return Program.ExitOk;
+            }
+
+            Console.WriteLine("已检测到：");
+            foreach (var java in installed)
+            {
+                Console.WriteLine($"  Java {java.MajorVersion,-3} {java.Path}");
+            }
+
+            var best = JavaScanner.SelectBest(installed, required);
+            Console.WriteLine(best is null
+                ? $"推荐：没有满足 Java {required}+ 的运行时，安装 Forge/NeoForge 时会按需下载 Mojang 运行时（或先运行 downcraft java --install {required}）。"
+                : $"推荐：{best}");
             return Program.ExitOk;
         }
 
@@ -492,6 +631,39 @@ internal static class Commands
         }
 
         Console.WriteLine();
+        Console.WriteLine("———— 启动器（只读扫描） ————");
+        try
+        {
+            var scan = await new LauncherDetector().DetectAsync(cancellationToken);
+            if (scan.Launchers.Count == 0)
+            {
+                Console.WriteLine("  未检测到已知启动器；可手动用 -d 指定 .minecraft 目录。");
+            }
+            else
+            {
+                foreach (var launcher in scan.Launchers)
+                {
+                    var location = launcher.ExecutablePath ?? launcher.DataDirectory ?? launcher.Evidence;
+                    Console.WriteLine($"  {launcher.DisplayName,-14}{location}");
+                }
+            }
+
+            var recommended = scan.GameDirectories.Where(d => d.Recommended).Take(4).ToList();
+            if (recommended.Count > 0)
+            {
+                Console.WriteLine("  建议安装目录：");
+                foreach (var directory in recommended)
+                {
+                    Console.WriteLine($"    {(directory.Exists ? "[存在]" : "[将新建]")} {directory.Path}（{directory.LauncherName}）");
+                }
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            Console.WriteLine($"  扫描失败：{ex.Message}");
+        }
+
+        Console.WriteLine();
         Console.WriteLine("———— 本地缓存 ————");
         var cacheFiles = Directory.Exists(paths.CacheDir) ? Directory.GetFiles(paths.CacheDir).Length : 0;
         Console.WriteLine($"  {paths.CacheDir}（{cacheFiles} 个文件）");
@@ -502,8 +674,71 @@ internal static class Commands
 
     // ------------------------------------------------------------------ helpers
 
+    private static readonly JsonSerializerOptions JsonOutput = new()
+    {
+        WriteIndented = true,
+        Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+    };
+
     private static ConsoleReporter CreateReporter(ArgParser parser) =>
         new(parser.Has("verbose", "v") ? LogLevel.Debug : LogLevel.Info);
+
+    /// <summary>
+    /// Resolves <c>--channel/--type</c>; the older <c>--snapshot</c> / <c>--all</c> switches keep
+    /// working so existing scripts do not break.
+    /// </summary>
+    private static VersionChannel ResolveChannel(ArgParser parser)
+    {
+        var raw = parser.Value("channel", "type", "version-type");
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            if (parser.Has("all"))
+            {
+                return VersionChannel.All;
+            }
+
+            return parser.Has("snapshot") ? VersionChannel.Snapshot : VersionChannel.Release;
+        }
+
+        if (!VersionChannels.TryParse(raw, out var channel))
+        {
+            throw new ArgumentException(
+                $"未知版本类型：{raw}（可用：release、snapshot、april-fools、legacy、all，或 正式版/快照版/愚人节版/早期测试版/全部）");
+        }
+
+        return channel;
+    }
+
+    /// <summary>Warns (but does not block) when an explicit version belongs to another channel.</summary>
+    private static async Task WarnChannelMismatchAsync(
+        string version,
+        VersionChannel channel,
+        SourceCatalog catalog,
+        IReporter reporter,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            var manifest = await new MinecraftCatalog(catalog)
+                .GetManifestAsync(null, false, reporter, cancellationToken);
+            var summary = manifest.Versions.FirstOrDefault(v => string.Equals(v.Id, version, StringComparison.OrdinalIgnoreCase));
+            if (summary is null)
+            {
+                return;
+            }
+
+            var actual = VersionChannels.Classify(summary);
+            if (actual != channel)
+            {
+                reporter.Warn(
+                    $"指定版本 {version} 属于{VersionChannels.DisplayName(actual)}，与所选版本类型（{VersionChannels.DisplayName(channel)}）不一致，仍按指定版本安装");
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            reporter.Debug($"无法核对版本类型：{ex.Message}");
+        }
+    }
 
     private static string ConfigDir() => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
@@ -548,18 +783,23 @@ internal static class Commands
             用法：
               downcraft install [版本] [选项]        下载原版 / 带 Mod 加载器的版本到 .minecraft
               downcraft verify  [版本] [选项]        校验已安装文件的完整性（不下载）
-              downcraft list [--installed]           列出可下载版本，或列出已安装版本
+              downcraft list [--channel <类型>]       列出可下载版本（正式版/快照版/愚人节版/早期测试版）
+              downcraft list --installed             列出已安装版本
               downcraft loaders [版本] --kind fabric  列出某加载器可用的版本
               downcraft sources [list|test|enable|disable|export|path]
-              downcraft java [--detect|--list|--install <主版本>]
-              downcraft doctor                       检查网络、下载源、Java 与磁盘空间
+              downcraft java [--detect|--list|--install <主版本>|--for <游戏版本>]
+              downcraft launchers [--json]           只读扫描本机启动器，推荐可用的 .minecraft 目录
+              downcraft doctor                       检查网络、下载源、Java、启动器与磁盘空间
 
             安装选项：
               -d, --dir <目录>          目标 .minecraft 目录（默认 %APPDATA%\.minecraft）
               -l, --loader <类型>       vanilla | fabric | quilt | forge | neoforge
                   --loader-version <v>  指定加载器版本（默认取最新稳定/推荐版）
+                  --channel <类型>      版本类型：release | snapshot | april-fools | legacy | all
+                                        （不指定版本号时按此类型取最新；默认 release）
               -j, --parallel <N>        并发下载数（默认 16）
               -s, --source <id,id>      指定下载源顺序，如 bmclapi,mojang
+                  --sources-file <路径> 使用自定义 sources.json
                   --priority            按配置优先级排序而不是实测延迟
                   --no-probe            跳过下载源测速
                   --no-assets           不下载资源文件（离线包体时可用，游戏内会缺贴图）
@@ -576,7 +816,13 @@ internal static class Commands
               downcraft install 1.20.1 --loader fabric
               downcraft install 1.21.1 --loader neoforge -d "D:\Games\.minecraft"
               downcraft install 1.20.1 --loader forge --loader-version 47.4.28 --source bmclapi,mojang
+              downcraft install --channel snapshot      # 最新快照
+              downcraft install --channel april-fools   # 最新愚人节版
+              downcraft install 26w14a --channel april-fools
               downcraft verify 1.20.1 --loader fabric
+              downcraft list --channel legacy -n 10
+              downcraft launchers
+              downcraft java --for 1.20.1
               downcraft java --install 21
             """);
     }

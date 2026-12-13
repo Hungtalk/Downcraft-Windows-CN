@@ -210,46 +210,54 @@ public sealed class VanillaInstaller
 
     private void PlanLibrary(InstallPlan plan, Library library, PlatformContext platform, string versionId, bool allowDownload)
     {
-        var artifact = library.Downloads?.Artifact;
+        var downloads = library.Downloads;
+        var artifact = downloads?.Artifact;
         var parsed = MavenCoordinate.TryParse(library.Name, out var coordinate);
 
-        var path = artifact?.Path;
-        var url = artifact?.Url;
-        var sha1 = artifact?.Sha1 ?? library.Sha1;
-        var size = artifact?.Size ?? library.Size;
-
-        if (string.IsNullOrWhiteSpace(path))
+        // A downloads section without a base artifact describes a natives-only library: the old
+        // version JSONs (beta/alpha and early releases) publish lwjgl-platform / jinput-platform
+        // with classifiers only, and the official launcher never fetches a base jar for those.
+        var nativesOnly = downloads is not null && artifact is null;
+        if (!nativesOnly)
         {
-            if (!parsed)
+            var path = artifact?.Path;
+            var url = artifact?.Url;
+            var sha1 = artifact?.Sha1 ?? library.Sha1;
+            var size = artifact?.Size ?? library.Size;
+
+            if (string.IsNullOrWhiteSpace(path))
             {
-                plan.Warnings.Add($"无法解析库坐标：{library.Name}");
-                return;
+                if (!parsed)
+                {
+                    plan.Warnings.Add($"无法解析库坐标：{library.Name}");
+                    return;
+                }
+
+                path = coordinate.ToRepositoryPath();
+                url ??= BuildMavenUrl(library.Url, path);
+            }
+            else if (string.IsNullOrWhiteSpace(url))
+            {
+                url = BuildMavenUrl(library.Url, path);
             }
 
-            path = coordinate.ToRepositoryPath();
-            url ??= BuildMavenUrl(library.Url, path);
+            var target = Path.Combine(_paths.LibrariesDir, PathEx.Rel(path));
+            plan.Files.Add(new DownloadTask
+            {
+                TargetPath = target,
+                Kind = ArtifactKind.Library,
+                Context = new SourceContext(
+                    VersionId: versionId,
+                    MavenPath: path,
+                    FileName: Path.GetFileName(path),
+                    Sha1: sha1,
+                    OriginalUrl: url),
+                Sha1 = sha1,
+                Size = size,
+                DownloadAllowed = allowDownload,
+                DisplayName = library.Name,
+            });
         }
-        else if (string.IsNullOrWhiteSpace(url))
-        {
-            url = BuildMavenUrl(library.Url, path);
-        }
-
-        var target = Path.Combine(_paths.LibrariesDir, PathEx.Rel(path));
-        plan.Files.Add(new DownloadTask
-        {
-            TargetPath = target,
-            Kind = ArtifactKind.Library,
-            Context = new SourceContext(
-                VersionId: versionId,
-                MavenPath: path,
-                FileName: Path.GetFileName(path),
-                Sha1: sha1,
-                OriginalUrl: url),
-            Sha1 = sha1,
-            Size = size,
-            DownloadAllowed = allowDownload,
-            DisplayName = library.Name,
-        });
 
         // Legacy (<1.19) natives are separate classifier jars unpacked into versions/<id>/natives.
         if (library.Natives is not { Count: > 0 } natives ||

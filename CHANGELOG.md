@@ -4,6 +4,58 @@ All notable changes to DownCraft are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.1.0] - 2026-12-13
+
+### Added
+
+- **Minecraft version channels** — the manifest is now classified into 正式版 / 快照版 / 愚人节版 /
+  早期测试版. `install`, `verify` and `list` accept
+  `--channel release|snapshot|april-fools|legacy|all` (Chinese names are accepted too) and, without an
+  explicit version, pick the newest version of that channel; an explicit version that belongs to
+  another channel only produces a warning. April Fools' builds are recognised by a built-in id list
+  (9 versions at the time of release). The GUI gained a "版本类型" picker that filters the version
+  list and its "共 N 个" counter; the legacy `--snapshot` / `--all` switches still work.
+- **Automatic Java detection and completion** — the new `JavaScanner` finds JVMs in the bundled
+  `runtime` folder, `JAVA_HOME`, `PATH`, common install locations and vendor registry keys
+  (JavaSoft, Adoptium, Azul, BellSoft, Microsoft, …), deduplicates them and probes `java -version`.
+  `SelectBest` picks the JVM matching the required major (same major first, then the smallest
+  satisfying one) and `RequiredMajor` reads `javaVersion` from the version JSON (8 when absent);
+  `JavaRuntimeManager` now reuses the scanner with unchanged behaviour and public API. The GUI shows a
+  "Java 运行时（自动补全）" card (detected JVMs with version and source, required Java for the selected
+  version, automatic best pick, manual `java.exe`, optional Mojang runtime download). `java --detect`
+  prints more detail and the new `downcraft java --for <version>` reports the requirement and the
+  recommended local JVM.
+- **Launcher detection (read-only, after user confirmation)** — the new `LauncherDetector` scans the
+  official launcher, PCL2, HMCL, PrismLauncher, MultiMC, ATLauncher, Modrinth App, CurseForge, BakaXL
+  and generic `.minecraft` folders with a depth limit; it writes no files, makes no network calls and
+  starts no processes. It reads PCL2 `Setup.ini` / `%APPDATA%\PCL`, HMCL
+  `user-game-directories.json` / legacy `hmcl.json`, Prism/MultiMC instance folders and the Java paths
+  recorded by launchers. `downcraft launchers [--json]` lists detected launchers, suggested install
+  directories (`[存在]` / `[将新建]`) and recorded Java paths; `doctor` gained a launcher section. The
+  GUI game-directory card has a "检测启动器…（只读）" button that asks for confirmation and can apply a
+  suggested directory with one click.
+
+### Changed
+
+- Unit tests grew from 148 to 245 (47 version-channel, 28 Java-scanner and 22 launcher-detector tests).
+- Documentation updated for version channels, Java completion, launcher detection, CLI options,
+  architecture and verified scenarios (README, `docs/USAGE.md`, `docs/ARCHITECTURE.md`).
+
+### Fixed
+
+- Legacy versions (Beta / Alpha / early releases) failed to install because libraries such as
+  `lwjgl-platform` / `jinput-platform` publish only classifier artifacts: the missing base jar was
+  requested as a normal library and the download returned 404. Such natives-only libraries now skip
+  the base jar and download only the current platform's classifier, matching the official launcher.
+
+### Known limitations
+
+- April Fools' versions are recognised from a built-in id list; a newly published joke version needs a
+  DownCraft update to be classified.
+- Launcher detection is read-only and covers only common launchers; PrismLauncher / MultiMC instance
+  directories must be imported again inside the launcher.
+- Very old versions may need Java 8 to run; DownCraft only places files, the launcher decides the JVM.
+
 ## [1.0.0] - 2026-10-29
 
 First public release.
@@ -50,4 +102,5 @@ First public release.
   handled by the managed `ZipArchive` fallback instead.
 - No built-in proxy UI; system / `HTTP_PROXY` / `HTTPS_PROXY` settings are honoured.
 
+[1.1.0]: https://github.com/Hungtalk/Downcraft-Windows-CN/releases/tag/v1.1.0
 [1.0.0]: https://github.com/Hungtalk/Downcraft-Windows-CN/releases/tag/v1.0.0

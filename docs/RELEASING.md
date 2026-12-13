@@ -56,7 +56,7 @@ git push origin main --tags
 
 推 tag 会触发 `.github/workflows/release.yml`：
 
-1. `windows-latest` 上构建解决方案并跑 148 个单元测试；
+1. `windows-latest` 上构建解决方案并跑全部单元测试；
 2. 校验 tag 与 `Directory.Build.props` 的版本一致；
 3. 调 `scripts/release.ps1` 生成两个包与校验和；
 4. 解压自包含包，运行 `downcraft.exe version` 冒烟验证；

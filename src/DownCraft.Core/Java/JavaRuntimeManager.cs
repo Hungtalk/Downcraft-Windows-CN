@@ -1,6 +1,5 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
-using System.Text.RegularExpressions;
 using DownCraft.Core.Diagnostics;
 using DownCraft.Core.Install;
 using DownCraft.Core.Meta;
@@ -9,12 +8,6 @@ using DownCraft.Core.Sources;
 using DownCraft.Core.Util;
 
 namespace DownCraft.Core.Java;
-
-/// <summary>A usable JVM installation.</summary>
-public sealed record JavaInstallation(string Path, int MajorVersion, string? VersionText, bool IsBundled)
-{
-    public override string ToString() => $"Java {MajorVersion}（{(IsBundled ? "内置" : "系统")}）{Path}";
-}
 
 /// <summary>One build of a Mojang Java runtime component (<c>all.json</c> entry).</summary>
 public sealed class JavaRuntimeEntry
@@ -68,13 +61,12 @@ public sealed class JavaRuntimeComponentManifest
 /// <c>&lt;gameDir&gt;/runtime/&lt;component&gt;/&lt;platform&gt;/&lt;component&gt;</c>. That layout is what
 /// launchers expect and is what the Forge/NeoForge installers are executed with.
 /// </summary>
-public sealed partial class JavaRuntimeManager
+public sealed class JavaRuntimeManager
 {
     private readonly GamePaths _paths;
     private readonly Downloader _downloader;
     private readonly IReporter _reporter;
-    private readonly Dictionary<string, JavaInstallation?> _probeCache = new(StringComparer.OrdinalIgnoreCase);
-    private readonly object _cacheLock = new();
+    private readonly JavaScanner _scanner;
     private Dictionary<string, List<JavaRuntimeEntry>>? _platformComponents;
 
     public JavaRuntimeManager(GamePaths paths, Downloader downloader, IReporter reporter)
@@ -82,47 +74,36 @@ public sealed partial class JavaRuntimeManager
         _paths = paths;
         _downloader = downloader;
         _reporter = reporter;
+        _scanner = new JavaScanner(paths.RuntimeDir);
     }
 
     /// <summary>Lists every JVM found on this machine (used by <c>downcraft java --detect</c> and doctor).</summary>
-    public async Task<IReadOnlyList<JavaInstallation>> DetectAllAsync(int minimumMajor = 8, CancellationToken cancellationToken = default)
-    {
-        var found = new List<JavaInstallation>();
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var candidate in EnumerateCandidates(null))
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            var installation = await ProbeAsync(candidate, cancellationToken).ConfigureAwait(false);
-            if (installation is not null && installation.MajorVersion >= minimumMajor && seen.Add(installation.Path))
-            {
-                found.Add(installation);
-            }
-        }
+    public Task<IReadOnlyList<JavaInstallation>> DetectAllAsync(int minimumMajor = 8, CancellationToken cancellationToken = default) =>
+        _scanner.ScanAsync(minimumMajor, reporter: _reporter, cancellationToken: cancellationToken);
 
-        return found;
-    }
-
-    /// <summary>Searches bundled runtimes, JAVA_HOME, PATH and the usual install roots.</summary>
+    /// <summary>
+    /// Searches bundled runtimes, JAVA_HOME, PATH and the usual install roots, then returns the
+    /// smallest installation that satisfies <paramref name="requiredMajor"/> (see <see cref="JavaScanner.SelectBest"/>).
+    /// </summary>
     public async Task<JavaInstallation?> FindAsync(int requiredMajor, string? explicitPath = null, CancellationToken cancellationToken = default)
     {
-        foreach (var candidate in EnumerateCandidates(explicitPath))
+        var installations = await _scanner
+            .ScanAsync(requiredMajor, explicitPath, reporter: _reporter, cancellationToken: cancellationToken)
+            .ConfigureAwait(false);
+
+        // A java.exe the user configured explicitly wins as long as it is new enough.
+        if (!string.IsNullOrWhiteSpace(explicitPath))
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            var installation = await ProbeAsync(candidate, cancellationToken).ConfigureAwait(false);
-            if (installation is null)
+            foreach (var installation in installations)
             {
-                continue;
+                if (SamePath(installation.Path, explicitPath))
+                {
+                    return installation;
+                }
             }
-
-            if (installation.MajorVersion >= requiredMajor)
-            {
-                return installation;
-            }
-
-            _reporter.Debug($"跳过 Java {installation.MajorVersion}（需要 {requiredMajor}+）：{candidate}", "java");
         }
 
-        return null;
+        return JavaScanner.SelectBest(installations, requiredMajor);
     }
 
     /// <summary>
@@ -351,205 +332,23 @@ public sealed partial class JavaRuntimeManager
             .Component;
     }
 
-    private IEnumerable<string> EnumerateCandidates(string? explicitPath)
+    private static int? ParseMajor(string? versionText) =>
+        JavaScanner.TryParseVersionOutput(versionText ?? string.Empty, out _, out var major) ? major : null;
+
+    private static bool SamePath(string left, string right)
     {
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-        if (!string.IsNullOrWhiteSpace(explicitPath) && File.Exists(explicitPath) && seen.Add(explicitPath))
+        if (string.Equals(left, right, StringComparison.OrdinalIgnoreCase))
         {
-            yield return explicitPath;
+            return true;
         }
 
-        foreach (var bundled in EnumerateBundledRuntimes())
-        {
-            if (seen.Add(bundled))
-            {
-                yield return bundled;
-            }
-        }
-
-        var javaHome = Environment.GetEnvironmentVariable("JAVA_HOME");
-        if (!string.IsNullOrWhiteSpace(javaHome))
-        {
-            var path = Path.Combine(javaHome, "bin", OperatingSystem.IsWindows() ? "java.exe" : "java");
-            if (File.Exists(path) && seen.Add(path))
-            {
-                yield return path;
-            }
-        }
-
-        foreach (var onPath in EnumerateOnPath())
-        {
-            if (seen.Add(onPath))
-            {
-                yield return onPath;
-            }
-        }
-
-        foreach (var installed in EnumerateInstalled())
-        {
-            if (seen.Add(installed))
-            {
-                yield return installed;
-            }
-        }
-    }
-
-    private IEnumerable<string> EnumerateBundledRuntimes()
-    {
-        if (!Directory.Exists(_paths.RuntimeDir))
-        {
-            yield break;
-        }
-
-        var executable = OperatingSystem.IsWindows() ? "java.exe" : "java";
-        string[] found;
         try
         {
-            found = Directory.GetFiles(_paths.RuntimeDir, executable, SearchOption.AllDirectories);
+            return string.Equals(Path.GetFullPath(left), Path.GetFullPath(right), StringComparison.OrdinalIgnoreCase);
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        catch (Exception ex) when (ex is ArgumentException or IOException or NotSupportedException)
         {
-            yield break;
-        }
-
-        foreach (var path in found)
-        {
-            if (string.Equals(Path.GetFileName(Path.GetDirectoryName(path)), "bin", StringComparison.OrdinalIgnoreCase))
-            {
-                yield return path;
-            }
+            return false;
         }
     }
-
-    private static IEnumerable<string> EnumerateOnPath()
-    {
-        var path = Environment.GetEnvironmentVariable("PATH");
-        if (string.IsNullOrWhiteSpace(path))
-        {
-            yield break;
-        }
-
-        var executable = OperatingSystem.IsWindows() ? "java.exe" : "java";
-        foreach (var directory in path.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-        {
-            string candidate;
-            try
-            {
-                candidate = Path.Combine(directory, executable);
-            }
-            catch (ArgumentException)
-            {
-                continue;
-            }
-
-            if (File.Exists(candidate))
-            {
-                yield return candidate;
-            }
-        }
-    }
-
-    private static IEnumerable<string> EnumerateInstalled()
-    {
-        if (!OperatingSystem.IsWindows())
-        {
-            yield break;
-        }
-
-        string[] roots =
-        [
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Java"),
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Eclipse Adoptium"),
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Microsoft"),
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Zulu"),
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "BellSoft"),
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Amazon Corretto"),
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "Eclipse Adoptium"),
-        ];
-
-        foreach (var root in roots)
-        {
-            if (!Directory.Exists(root))
-            {
-                continue;
-            }
-
-            string[] candidates;
-            try
-            {
-                candidates = Directory.GetFiles(root, "java.exe", SearchOption.AllDirectories);
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                continue;
-            }
-
-            foreach (var candidate in candidates)
-            {
-                if (string.Equals(Path.GetFileName(Path.GetDirectoryName(candidate)), "bin", StringComparison.OrdinalIgnoreCase))
-                {
-                    yield return candidate;
-                }
-            }
-        }
-    }
-
-    private async Task<JavaInstallation?> ProbeAsync(string javaPath, CancellationToken cancellationToken)
-    {
-        lock (_cacheLock)
-        {
-            if (_probeCache.TryGetValue(javaPath, out var cached))
-            {
-                return cached;
-            }
-        }
-
-        var result = await ProcessRunner.CaptureAsync(javaPath, ["-version"], TimeSpan.FromSeconds(20), cancellationToken)
-            .ConfigureAwait(false);
-
-        JavaInstallation? installation = null;
-        if (result.Success)
-        {
-            var match = VersionRegex().Match(result.Combined);
-            if (match.Success && ParseMajor(match.Value) is { } major)
-            {
-                installation = new JavaInstallation(
-                    javaPath,
-                    major,
-                    match.Value,
-                    IsBundled: javaPath.StartsWith(_paths.RuntimeDir, StringComparison.OrdinalIgnoreCase));
-            }
-        }
-
-        lock (_cacheLock)
-        {
-            _probeCache[javaPath] = installation;
-        }
-
-        return installation;
-    }
-
-    private static int? ParseMajor(string? versionText)
-    {
-        if (string.IsNullOrWhiteSpace(versionText))
-        {
-            return null;
-        }
-
-        var match = VersionRegex().Match(versionText);
-        if (!match.Success)
-        {
-            return null;
-        }
-
-        var majorText = match.Groups[1].Value;
-        // Legacy style "1.8.0_392" means Java 8.
-        return majorText == "1" && match.Groups[2].Success
-            ? int.Parse(match.Groups[2].Value)
-            : int.Parse(majorText);
-    }
-
-    [GeneratedRegex(@"(?<![\d.])(\d+)(?:\.(\d+))?")]
-    private static partial Regex VersionRegex();
 }

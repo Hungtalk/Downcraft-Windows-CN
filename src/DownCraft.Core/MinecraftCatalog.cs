@@ -4,6 +4,7 @@ using DownCraft.Core.Install;
 using DownCraft.Core.Meta;
 using DownCraft.Core.Net;
 using DownCraft.Core.Sources;
+using DownCraft.Core.Util;
 
 namespace DownCraft.Core;
 
@@ -43,6 +44,86 @@ public sealed class MinecraftCatalog
         return await service
             .GetManifestAsync(cacheDirectory ?? DefaultCacheDirectory, refresh, cancellationToken)
             .ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Loads the per-version JSON (needed for the <c>javaVersion</c> requirement). Unlike the
+    /// installer this never touches a game directory: the document is cached under the catalog's
+    /// own cache folder. Returns <c>null</c> when the id is not part of the manifest.
+    /// </summary>
+    public async Task<VersionMeta?> GetVersionMetaAsync(
+        string versionId,
+        string? cacheDirectory = null,
+        bool refresh = false,
+        IReporter? reporter = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(versionId))
+        {
+            return null;
+        }
+
+        reporter ??= NullReporter.Instance;
+        var cache = cacheDirectory ?? DefaultCacheDirectory;
+        var versionFile = Path.Combine(cache, "versions", versionId + ".json");
+
+        if (!refresh && File.Exists(versionFile))
+        {
+            try
+            {
+                var cached = MinecraftJson.Deserialize<VersionMeta>(File.ReadAllBytes(versionFile));
+                if (cached is not null && !string.IsNullOrWhiteSpace(cached.Id))
+                {
+                    return cached;
+                }
+            }
+            catch (System.Text.Json.JsonException)
+            {
+                reporter.Debug($"缓存的版本文件已损坏，重新下载：{versionId}", "version");
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                reporter.Debug($"无法读取缓存的版本文件（{ex.Message}）", "version");
+            }
+        }
+
+        var pump = new ProgressPump(reporter);
+        var router = new SourceRouter(_sources.Enabled, health: null, preferPriorityOrder: true);
+        using var downloader = new Downloader(router, new DownloaderOptions { MaxParallel = 4 }, reporter, pump);
+        var service = new VersionManifestService(downloader, reporter);
+
+        var manifest = await service
+            .GetManifestAsync(cache, refresh: false, cancellationToken)
+            .ConfigureAwait(false);
+
+        var summary = service.FindVersion(manifest, versionId);
+        if (summary is null)
+        {
+            return null;
+        }
+
+        var bytes = await downloader
+            .GetBytesAsync(
+                ArtifactKind.VersionJson,
+                new SourceContext(VersionId: summary.Id, Sha1: summary.Sha1, OriginalUrl: summary.Url),
+                required: true,
+                cancellationToken)
+            .ConfigureAwait(false);
+
+        var meta = MinecraftJson.Deserialize<VersionMeta>(bytes!)
+            ?? throw new InvalidDataException($"{versionId}.json 解析失败");
+
+        try
+        {
+            PathEx.EnsureParent(versionFile);
+            await File.WriteAllBytesAsync(versionFile, bytes!, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            reporter.Debug($"无法写入版本文件缓存（{ex.Message}）", "version");
+        }
+
+        return meta;
     }
 
     /// <summary>Measures latency of every enabled mirror.</summary>

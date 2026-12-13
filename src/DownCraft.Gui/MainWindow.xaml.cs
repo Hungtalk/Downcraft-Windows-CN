@@ -5,6 +5,7 @@ using System.Windows;
 using System.Windows.Threading;
 using Microsoft.Win32;
 using DownCraft.Core.Diagnostics;
+using DownCraft.Core.Install;
 
 namespace DownCraft.Gui;
 
@@ -122,11 +123,76 @@ public partial class MainWindow : Window
         await _viewModel.RefreshVersionsAsync(force: true);
     }
 
+    private async void RefreshJavaButton_Click(object sender, RoutedEventArgs e)
+    {
+        await _viewModel.RefreshJavaAsync();
+    }
+
+    private void BrowseJavaButton_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var dialog = new OpenFileDialog
+            {
+                Title = "选择 java.exe",
+                Filter = "java.exe|java.exe|可执行文件|*.exe|所有文件|*.*",
+                CheckFileExists = true,
+                Multiselect = false,
+            };
+
+            var current = _viewModel.ResolveJavaPath();
+            if (!string.IsNullOrWhiteSpace(current) && File.Exists(current))
+            {
+                dialog.InitialDirectory = Path.GetDirectoryName(current);
+            }
+
+            if (dialog.ShowDialog(this) == true && !string.IsNullOrWhiteSpace(dialog.FileName))
+            {
+                _viewModel.SetCustomJavaPath(dialog.FileName);
+            }
+        }
+        catch (Exception ex)
+        {
+            _viewModel.AppendLog(LogLevel.Error, "选择 java.exe 失败：" + ex.Message);
+        }
+    }
+
+    private async void ScanLaunchersButton_Click(object sender, RoutedEventArgs e)
+    {
+        var answer = MessageBox.Show(
+            this,
+            "将只读扫描本机常见启动器（官方启动器、PCL2、HMCL、PrismLauncher、MultiMC 等）的配置目录，" +
+            "用于推荐可直接使用的 .minecraft 安装目录。\n\n" +
+            "扫描不会修改任何文件，也不会联网；配置内容只在本次运行内使用。\n\n是否继续？",
+            "检测启动器",
+            MessageBoxButton.YesNo,
+            MessageBoxImage.Question,
+            MessageBoxResult.Yes);
+
+        if (answer == MessageBoxResult.Yes)
+        {
+            await _viewModel.ScanLaunchersAsync();
+        }
+    }
+
+    private void UseLauncherDirButton_Click(object sender, RoutedEventArgs e) =>
+        _viewModel.ApplyLauncherDirectory();
+
     private async void LoaderComboBox_SelectionChanged(object sender, System.Windows.Controls.SelectionChangedEventArgs e)
     {
         if (DataContext is MainViewModel)
         {
             await _viewModel.RefreshLoaderVersionsAsync();
+        }
+    }
+
+    private async void VersionComboBox_SelectionChanged(object sender, System.Windows.Controls.SelectionChangedEventArgs e)
+    {
+        if (DataContext is MainViewModel viewModel &&
+            viewModel.SelectedLoader.Kind != LoaderKind.Vanilla &&
+            !string.IsNullOrWhiteSpace(viewModel.SelectedVersion))
+        {
+            await viewModel.RefreshLoaderVersionsAsync();
         }
     }
 

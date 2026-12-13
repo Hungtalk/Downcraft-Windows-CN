@@ -19,9 +19,12 @@
 ┌──────────────▼──────────────────────────────────▼──────────────┐
 │ DownCraft.Core                                                 │
 │  MinecraftInstaller ── 编排：清单→版本→原版→加载器→启动器配置     │
+│  VersionChannels    ── 版本类型分类 / 筛选 / 最新版选择           │
 │  VanillaInstaller    ── 生成/执行 InstallPlan（client/库/资源）   │
 │  LoaderInstaller     ── Fabric/Quilt 合并；Forge/NeoForge 安装器  │
+│  JavaScanner        ── 发现本机 Java 并解析 java -version         │
 │  JavaRuntimeManager  ── 定位/下载 Mojang Java 运行时             │
+│  LauncherDetector   ── 只读扫描启动器配置，推荐 .minecraft 目录   │
 │  VersionManifestService ── 元数据获取 + 本地缓存                  │
 │  Downloader          ── 多源路由、重试、续传、哈希校验、并发      │
 │  SourceRouter/Catalog/Health/Breaker ── 下载源与排序             │
@@ -47,7 +50,10 @@
 | `SourceHealthStore` | 各源实测延迟与失败次数，落盘 `<gameDir>/.downcraft/source-health.json` |
 | `SourceBreaker` | 会话内熔断：某源对某类文件连续失败 3 次后本轮跳过 |
 | `LoaderInstaller` | Fabric/Quilt 元数据合并；Forge/NeoForge 安装器下载、依赖预置、执行、结果识别 |
-| `JavaRuntimeManager` | `JAVA_HOME`/PATH/常见安装目录/自带 runtime 探测；缺失时按 Mojang 清单下载 |
+| `VersionChannels` | 清单条目的版本类型分类（正式版/快照版/愚人节版/早期测试版）、筛选、计数、最新版选择与中文显示名；愚人节版按内置 id 清单识别 |
+| `JavaScanner` | 发现本机 JVM（内置 runtime、`JAVA_HOME`、PATH、常见安装目录、注册表），执行 `java -version` 解析主版本；`SelectBest` 按版本要求选最佳，`RequiredMajor` 读取版本 JSON 的 `javaVersion`（缺省 8） |
+| `JavaRuntimeManager` | 复用 `JavaScanner` 探测本机 Java；缺失时按 Mojang 清单下载（行为与公开 API 不变） |
+| `LauncherDetector` | 只读扫描启动器配置与常见目录，产出启动器列表、`.minecraft` 目录建议（是否已存在/可直接使用）与启动器记录的 Java 路径；不写文件、不联网、不启动进程 |
 | `VersionManifestService` | 清单与版本 JSON 的获取、校验、缓存（失败时回退旧缓存） |
 
 ## 安装流水线
@@ -64,6 +70,8 @@
 9. 收尾                保存源健康数据；输出统计
 ```
 
+版本类型（`--channel`）只影响「选哪个版本」与列表展示：进入安装流水线后，任何版本都走同一条原版/加载器流程。
+
 ### 原版细节
 
 - **rules 求值**（`RuleEvaluator`）：空规则=允许；否则「最后一条匹配的规则生效，默认拒绝」，
@@ -72,6 +80,9 @@
   优先用 `downloads.artifact` 的 path/url；Fabric/Quilt profile 只有 `url` 根地址时按坐标拼。
 - **旧版 natives**：`natives` + `downloads.classifiers` 的版本（≤1.18）下载对应 classifier，
   解压到 `versions/<id>/natives`，遵守 `extract.exclude`；1.19+ 的 natives 是普通库，只下载不解压。
+- **旧版 natives-only 库**：Beta/Alpha 与早期正式版的版本 JSON 里，`lwjgl-platform` / `jinput-platform`
+  这类库的 `downloads` 只有 `classifiers`、没有主构件，官方启动器也不会为它们下载主 jar。
+  这类库跳过主 jar，只下载当前平台的 classifier；此前会把不存在的主 jar 当普通库下载，导致 404。
 - **资源文件**：索引写入 `assets/indexes/<id>.json`，对象按 SHA-1 前两位分桶；
   `virtual` → `assets/virtual/<index>/<name>`，`map_to_resources` → `<gameDir>/resources/<name>`。
 
@@ -161,7 +172,9 @@ DownloadTask(Kind, SourceContext{VersionId, MavenPath, AssetHash, OriginalUrl, S
 
 ## 测试策略
 
-- 单元测试（xunit.v3，148 个）覆盖规则求值、Maven 路径、模板展开/排序、源目录完整性、
-  JSON 容错（含 Fabric 的无冒号时区）、路径安全、SHA-1、ZIP 解压与 zip-slip、启动器配置合并。
+- 单元测试（xunit.v3，245 个）覆盖规则求值、Maven 路径、模板展开/排序、源目录完整性、
+  JSON 容错（含 Fabric 的无冒号时区）、路径安全、SHA-1、ZIP 解压与 zip-slip、启动器配置合并；
+  新增覆盖版本类型分类/筛选/最新版与中文别名（47 个）、Java 探测结果解析与 `SelectBest`（28 个）、
+  启动器配置解析与目录建议去重合并（22 个）。
 - 真实网络验证靠 `scripts/smoke-test.ps1` 与手工矩阵（原版/4 种加载器/最新版/幂等/校验）。
 - 测试不依赖固定的公网资源内容，也不写用户真实 `.minecraft`（`TempDirectory` 建在测试输出目录下）。

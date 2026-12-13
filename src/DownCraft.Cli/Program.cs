@@ -22,7 +22,7 @@ internal static class Program
 
         if (args[0] is "version" or "--version" or "-V")
         {
-            var version = Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "1.0.0";
+            var version = Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "1.1.0";
             Console.WriteLine($"downcraft {version}  ({DownCraft.Core.Native.NativeStatus.Describe()})");
             return ExitOk;
         }
@@ -46,6 +46,7 @@ internal static class Program
                 "loaders" => await Commands.LoadersAsync(new ArgParser(args[1..]), cts.Token),
                 "sources" => await Commands.SourcesAsync(new ArgParser(args[1..]), cts.Token),
                 "java" => await Commands.JavaAsync(new ArgParser(args[1..]), cts.Token),
+                "launchers" or "launcher" => await Commands.LaunchersAsync(new ArgParser(args[1..]), cts.Token),
                 "doctor" => await Commands.DoctorAsync(new ArgParser(args[1..]), cts.Token),
                 _ => Unknown(args[0]),
             };
@@ -72,6 +73,14 @@ internal static class Program
             Console.Error.WriteLine($"[失败] 下载失败：{ex.Message}");
             Console.Error.WriteLine("       可以用 “downcraft sources test” 检查下载源，或加上 --verbose 查看细节。");
             return ExitFailed;
+        }
+        catch (ArgumentException ex)
+        {
+            // Invalid option values (unknown loader / channel …) are usage errors, not crashes.
+            Console.Error.WriteLine();
+            Console.Error.WriteLine($"[用法] {ex.Message}");
+            Console.Error.WriteLine("       运行 “downcraft --help” 查看用法。");
+            return ExitUsage;
         }
         catch (Exception ex) when (ex is HttpRequestException or IOException or UnauthorizedAccessException)
         {

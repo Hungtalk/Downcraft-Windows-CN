@@ -8,7 +8,7 @@
         d:DataContext="{d:DesignInstance Type=local:MainViewModel}"
         Title="DownCraft — Minecraft 下载器"
         Icon="assets/app.ico"
-        Height="720" Width="1060" MinHeight="500" MinWidth="780"
+        Height="780" Width="1120" MinHeight="560" MinWidth="820"
         WindowStartupLocation="CenterScreen"
         Background="{StaticResource Brush.Background}"
         FontFamily="Microsoft YaHei UI, Segoe UI">
@@ -33,7 +33,7 @@
                     </StackPanel>
                 </StackPanel>
                 <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
-                    <TextBlock Text="v1.0" Foreground="#667085" FontSize="11" VerticalAlignment="Center" />
+                    <TextBlock Text="{Binding VersionText}" Foreground="#667085" FontSize="11" VerticalAlignment="Center" />
                 </StackPanel>
             </Grid>
         </Border>
@@ -41,7 +41,7 @@
         <!-- Body -->
         <Grid Grid.Row="1" Margin="16,16,16,8">
             <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="368" MinWidth="320" />
+                <ColumnDefinition Width="400" MinWidth="340" />
                 <ColumnDefinition Width="*" />
             </Grid.ColumnDefinitions>
 
@@ -73,6 +73,40 @@
                             </Grid>
                             <TextBlock Text="安装结果就是这个目录，HMCL / PCL2 / Prism / 官方启动器都能识别。"
                                        Foreground="{StaticResource Brush.Muted}" FontSize="11" Margin="0,8,0,0" TextWrapping="Wrap" />
+
+                            <Border BorderBrush="{StaticResource Brush.Border}" BorderThickness="0,1,0,0"
+                                    Margin="0,10,0,0" Padding="0,10,0,0">
+                                <StackPanel>
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Text="从已安装的启动器选择" FontSize="12"
+                                                   Foreground="{StaticResource Brush.Muted}" VerticalAlignment="Center" />
+                                        <Button Grid.Column="1" Content="检测启动器…（只读）" Style="{StaticResource SecondaryButton}"
+                                                Padding="10,5" FontSize="11" IsEnabled="{Binding CanScanLaunchers}"
+                                                Click="ScanLaunchersButton_Click" />
+                                    </Grid>
+                                    <TextBlock Text="{Binding LauncherHintText}" Foreground="{StaticResource Brush.Muted}" FontSize="11"
+                                               Margin="0,6,0,0" TextWrapping="Wrap" />
+                                    <Grid Margin="0,8,0,0">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <ComboBox Grid.Column="0" ItemsSource="{Binding LauncherDirectories}"
+                                                  SelectedItem="{Binding SelectedLauncherDirectory}"
+                                                  DisplayMemberPath="Display"
+                                                  IsEnabled="{Binding HasLauncherSuggestions}" />
+                                        <Button Grid.Column="1" Content="使用此目录" Style="{StaticResource SecondaryButton}"
+                                                Margin="8,0,0,0" Padding="10,5" FontSize="11"
+                                                IsEnabled="{Binding HasLauncherSuggestions}" Click="UseLauncherDirButton_Click" />
+                                    </Grid>
+                                    <TextBlock Text="{Binding SelectedLauncherNote}" Foreground="{StaticResource Brush.Muted}" FontSize="11"
+                                               Margin="0,6,0,0" TextWrapping="Wrap" />
+                                </StackPanel>
+                            </Border>
                         </StackPanel>
                     </Border>
 
@@ -80,7 +114,11 @@
                         <StackPanel>
                             <TextBlock Text="版本与 Mod 加载器" Style="{StaticResource CardTitle}" />
 
-                            <TextBlock Text="Minecraft 版本" FontSize="12" Foreground="{StaticResource Brush.Muted}" Margin="0,0,0,4" />
+                            <TextBlock Text="版本类型" FontSize="12" Foreground="{StaticResource Brush.Muted}" Margin="0,0,0,4" />
+                            <ComboBox ItemsSource="{Binding VersionChannels}" DisplayMemberPath="Name"
+                                      SelectedItem="{Binding SelectedVersionChannel}" />
+
+                            <TextBlock Text="Minecraft 版本" FontSize="12" Foreground="{StaticResource Brush.Muted}" Margin="0,10,0,4" />
                             <Grid>
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="*" />
@@ -89,10 +127,13 @@
                                 <ComboBox Grid.Column="0" IsEditable="True"
                                           ItemsSource="{Binding Versions}"
                                           Text="{Binding SelectedVersion, UpdateSourceTrigger=PropertyChanged}"
+                                          SelectionChanged="VersionComboBox_SelectionChanged"
                                           ToolTip="可直接输入版本号，例如 1.20.1 / 1.21.4 / 26.3" />
                                 <Button Grid.Column="1" Content="刷新" Style="{StaticResource SecondaryButton}"
                                         Margin="8,0,0,0" Padding="10,6" Click="RefreshVersionsButton_Click" />
                             </Grid>
+                            <TextBlock Text="{Binding VersionsCountText}" Foreground="{StaticResource Brush.Muted}"
+                                       FontSize="11" Margin="0,4,0,0" />
 
                             <TextBlock Text="加载器" FontSize="12" Foreground="{StaticResource Brush.Muted}" Margin="0,10,0,4" />
                             <ComboBox ItemsSource="{Binding Loaders}" DisplayMemberPath="Name"
@@ -108,6 +149,33 @@
 
                     <Border Style="{StaticResource CardStyle}">
                         <StackPanel>
+                            <TextBlock Text="Java 运行时（自动补全）" Style="{StaticResource CardTitle}" />
+                            <TextBlock Text="{Binding JavaSummaryText}" Foreground="{StaticResource Brush.Muted}"
+                                       FontSize="11" TextWrapping="Wrap" />
+                            <ComboBox Margin="0,6,0,0" ItemsSource="{Binding JavaOptions}"
+                                      SelectedItem="{Binding SelectedJavaOption}" DisplayMemberPath="Display"
+                                      ToolTip="安装 Forge / NeoForge 时使用；原版安装不需要 Java" />
+                            <Grid Margin="0,8,0,0">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <Button Grid.Column="0" Content="重新检测" Style="{StaticResource SecondaryButton}"
+                                        Padding="10,6" FontSize="12" IsEnabled="{Binding CanRefreshJava}"
+                                        Click="RefreshJavaButton_Click" />
+                                <Button Grid.Column="1" Content="选择 java.exe…" Style="{StaticResource SecondaryButton}"
+                                        Padding="10,6" FontSize="12" Margin="8,0,0,0" Click="BrowseJavaButton_Click" />
+                            </Grid>
+                            <TextBlock Text="{Binding JavaHintText}" Foreground="{StaticResource Brush.Muted}" FontSize="11"
+                                       Margin="0,8,0,0" TextWrapping="Wrap" />
+                            <CheckBox Margin="0,8,0,0" IsChecked="{Binding AutoJava}">
+                                <TextBlock Text="缺失时自动下载 Mojang Java 运行时（Forge / NeoForge 需要）" TextWrapping="Wrap" />
+                            </CheckBox>
+                        </StackPanel>
+                    </Border>
+
+                    <Border Style="{StaticResource CardStyle}">
+                        <StackPanel>
                             <TextBlock Text="下载选项" Style="{StaticResource CardTitle}" />
 
                             <CheckBox IsChecked="{Binding DownloadAssets}">
@@ -115,9 +183,6 @@
                             </CheckBox>
                             <CheckBox IsChecked="{Binding WriteLauncherProfile}">
                                 <TextBlock Text="写入 launcher_profiles.json（启动器自动识别）" TextWrapping="Wrap" />
-                            </CheckBox>
-                            <CheckBox IsChecked="{Binding AutoJava}">
-                                <TextBlock Text="需要时自动下载 Mojang Java 运行时" TextWrapping="Wrap" />
                             </CheckBox>
 
                             <Grid Margin="0,8,0,0">

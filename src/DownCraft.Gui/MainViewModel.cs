@@ -63,16 +63,40 @@ public sealed record LoaderOption(string Name, LoaderKind Kind);
 /// <summary>Combo-box item for a mirror strategy.</summary>
 public sealed record SourceModeOption(string Name, IReadOnlyList<string> Order, bool PreferPriority, bool Probe);
 
+/// <summary>Combo-box item for the Minecraft version type picker.</summary>
+public sealed record VersionChannelOption(string Name, VersionChannel Channel)
+{
+    public override string ToString() => Name;
+}
+
+/// <summary>Combo-box item for the Java runtime picker.</summary>
+public sealed record JavaOption(string Display, JavaInstallation? Installation, bool IsAuto, bool IsCustom)
+{
+    public override string ToString() => Display;
+}
+
+/// <summary>Combo-box item for a directory suggested by the launcher scan.</summary>
+public sealed record LauncherDirectoryOption(string Display, string Path, string Note, bool Recommended)
+{
+    public override string ToString() => Display;
+}
+
 /// <summary>View model behind the single window; owns the installer run and all UI state.</summary>
 public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
 {
     public const string LatestLoaderVersionLabel = "最新（自动）";
 
+    private static readonly JavaOption AutoJavaOption = new("自动选择（推荐）", null, IsAuto: true, IsCustom: false);
+    private static readonly JavaOption CustomJavaOption = new("自定义 java.exe…", null, IsAuto: false, IsCustom: true);
+
     private readonly MinecraftCatalog _catalog;
     private readonly MinecraftInstaller _installer;
 
+    private VersionManifest? _manifest;
     private string _gameDirectory = string.Empty;
     private string? _selectedVersion;
+    private VersionChannelOption _selectedVersionChannel;
+    private string _versionsCountText = string.Empty;
     private LoaderOption _selectedLoader;
     private string? _selectedLoaderVersion = LatestLoaderVersionLabel;
     private int _selectedParallelism = 16;
@@ -88,13 +112,27 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     private string _speedText = string.Empty;
     private string _summaryText = string.Empty;
     private CancellationTokenSource? _cancellation;
+    private CancellationTokenSource? _versionMetaCancellation;
+    private bool _initialized;
+
+    private IReadOnlyList<JavaInstallation> _detectedJava = [];
+    private List<string> _launcherJavaPaths = [];
+    private string? _customJavaPath;
+    private JavaOption? _selectedJavaOption = AutoJavaOption;
+    private int? _requiredJavaMajor;
+    private string _javaSummaryText = "尚未检测 Java";
+    private string _javaHintText = "选择版本后会自动判断它需要的 Java 版本。";
+    private bool _isJavaScanBusy;
+    private int _javaScanGeneration;
+
+    private bool _isLauncherScanBusy;
+    private string _launcherHintText = "只读扫描本机启动器，帮你找到可直接使用的 .minecraft 目录。";
+    private LauncherDirectoryOption? _selectedLauncherDirectory;
 
     public MainViewModel()
     {
         _catalog = new MinecraftCatalog();
         _installer = new MinecraftInstaller(_catalog.Sources);
-
-        GameDirectory = ResolveDefaultGameDirectory();
 
         Loaders =
         [
@@ -105,6 +143,11 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             new LoaderOption("NeoForge", LoaderKind.NeoForge),
         ];
         _selectedLoader = Loaders[0];
+
+        VersionChannels = DownCraft.Core.Meta.VersionChannels.Selectable
+            .Select(channel => new VersionChannelOption(DownCraft.Core.Meta.VersionChannels.DisplayName(channel), channel))
+            .ToList();
+        _selectedVersionChannel = VersionChannels[0];
 
         LoaderVersions = [LatestLoaderVersionLabel];
         ParallelismOptions = [8, 16, 32];
@@ -117,8 +160,12 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         ];
         _selectedSourceMode = SourceModes[0];
 
+        JavaOptions = [AutoJavaOption, CustomJavaOption];
+        LauncherDirectories = [];
+
+        GameDirectory = ResolveDefaultGameDirectory();
         NativeStatusText = "原生模块：" + NativeStatus.Describe();
-        FooterText = "输出为标准的 .minecraft 目录结构，可被任意启动器直接识别。";
+        FooterText = "输出为标准的 .minecraft 目录结构，可被任意启动器直接识别；启动器扫描只读、不会修改文件。";
     }
 
     public event PropertyChangedEventHandler? PropertyChanged;
@@ -129,7 +176,13 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
 
     public ObservableCollection<LogLine> LogLines { get; } = [];
 
+    public ObservableCollection<JavaOption> JavaOptions { get; }
+
+    public ObservableCollection<LauncherDirectoryOption> LauncherDirectories { get; }
+
     public IReadOnlyList<LoaderOption> Loaders { get; }
+
+    public IReadOnlyList<VersionChannelOption> VersionChannels { get; }
 
     public IReadOnlyList<int> ParallelismOptions { get; }
 
@@ -139,16 +192,54 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
 
     public string FooterText { get; }
 
+    public string VersionText { get; } =
+        "v" + (System.Reflection.Assembly.GetExecutingAssembly().GetName().Version?.ToString(2) ?? "1.1");
+
     public string GameDirectory
     {
         get => _gameDirectory;
-        set => SetField(ref _gameDirectory, value);
+        set
+        {
+            if (SetField(ref _gameDirectory, value))
+            {
+                ScheduleJavaRescan();
+            }
+        }
     }
 
     public string? SelectedVersion
     {
         get => _selectedVersion;
-        set => SetField(ref _selectedVersion, value);
+        set
+        {
+            if (SetField(ref _selectedVersion, value))
+            {
+                ScheduleVersionMetaRefresh();
+            }
+        }
+    }
+
+    public VersionChannelOption SelectedVersionChannel
+    {
+        get => _selectedVersionChannel;
+        set
+        {
+            if (value is null)
+            {
+                return;
+            }
+
+            if (SetField(ref _selectedVersionChannel, value))
+            {
+                ApplyVersionFilter(selectLatest: true);
+            }
+        }
+    }
+
+    public string VersionsCountText
+    {
+        get => _versionsCountText;
+        private set => SetField(ref _versionsCountText, value);
     }
 
     public LoaderOption SelectedLoader
@@ -159,6 +250,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             if (SetField(ref _selectedLoader, value))
             {
                 OnPropertyChanged(nameof(LoaderVersionEnabled));
+                UpdateJavaHint();
             }
         }
     }
@@ -196,8 +288,94 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
     public bool AutoJava
     {
         get => _autoJava;
-        set => SetField(ref _autoJava, value);
+        set
+        {
+            if (SetField(ref _autoJava, value))
+            {
+                UpdateJavaHint();
+            }
+        }
     }
+
+    public JavaOption? SelectedJavaOption
+    {
+        get => _selectedJavaOption;
+        set
+        {
+            if (value is null)
+            {
+                return;
+            }
+
+            if (SetField(ref _selectedJavaOption, value))
+            {
+                UpdateJavaHint();
+            }
+        }
+    }
+
+    public string JavaSummaryText
+    {
+        get => _javaSummaryText;
+        private set => SetField(ref _javaSummaryText, value);
+    }
+
+    public string JavaHintText
+    {
+        get => _javaHintText;
+        private set => SetField(ref _javaHintText, value);
+    }
+
+    public bool IsJavaScanBusy
+    {
+        get => _isJavaScanBusy;
+        private set
+        {
+            if (SetField(ref _isJavaScanBusy, value))
+            {
+                OnPropertyChanged(nameof(CanRefreshJava));
+            }
+        }
+    }
+
+    public bool CanRefreshJava => !IsJavaScanBusy;
+
+    public string LauncherHintText
+    {
+        get => _launcherHintText;
+        private set => SetField(ref _launcherHintText, value);
+    }
+
+    public bool IsLauncherScanBusy
+    {
+        get => _isLauncherScanBusy;
+        private set
+        {
+            if (SetField(ref _isLauncherScanBusy, value))
+            {
+                OnPropertyChanged(nameof(CanScanLaunchers));
+            }
+        }
+    }
+
+    public bool CanScanLaunchers => !IsLauncherScanBusy;
+
+    public LauncherDirectoryOption? SelectedLauncherDirectory
+    {
+        get => _selectedLauncherDirectory;
+        set
+        {
+            if (SetField(ref _selectedLauncherDirectory, value))
+            {
+                OnPropertyChanged(nameof(HasLauncherSuggestions));
+                OnPropertyChanged(nameof(SelectedLauncherNote));
+            }
+        }
+    }
+
+    public bool HasLauncherSuggestions => LauncherDirectories.Count > 0;
+
+    public string SelectedLauncherNote => SelectedLauncherDirectory?.Note ?? string.Empty;
 
     public bool IsBusy
     {
@@ -251,11 +429,13 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         private set => SetField(ref _summaryText, value);
     }
 
-    /// <summary>Loads the version manifest and selects the newest release.</summary>
+    /// <summary>Loads the manifest, picks the newest release and probes the machine for Java.</summary>
     public async Task InitializeAsync()
     {
         AppendLog(LogLevel.Info, "正在获取版本清单…", "启动");
         await RefreshVersionsAsync(force: false).ConfigureAwait(true);
+        _initialized = true;
+        await RefreshJavaAsync().ConfigureAwait(true);
     }
 
     /// <summary>Reloads the version list from the manifest.</summary>
@@ -264,23 +444,48 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         var reporter = new UiReporter(this);
         try
         {
-            var manifest = await _catalog.GetManifestAsync(null, force, reporter).ConfigureAwait(true);
-            Versions.Clear();
-            foreach (var version in manifest.Versions.Where(v => v.IsRelease).Select(v => v.Id))
-            {
-                Versions.Add(version);
-            }
-
-            if (string.IsNullOrWhiteSpace(SelectedVersion))
-            {
-                SelectedVersion = manifest.Latest.Release ?? Versions.FirstOrDefault();
-            }
-
-            AppendLog(LogLevel.Info, $"版本清单就绪，共 {Versions.Count} 个正式版（最新 {manifest.Latest.Release}）", "启动");
+            _manifest = await _catalog.GetManifestAsync(null, force, reporter).ConfigureAwait(true);
+            ApplyVersionFilter(selectLatest: false, forceSelection: true);
+            AppendLog(
+                LogLevel.Info,
+                $"版本清单就绪：{SelectedVersionChannel.Name} {Versions.Count} 个（{DownCraft.Core.Meta.VersionChannels.DescribeCounts(_manifest)}）",
+                "启动");
         }
         catch (Exception ex)
         {
             AppendLog(LogLevel.Error, "无法获取版本清单：" + ex.Message, "启动");
+        }
+    }
+
+    /// <summary>Fills the version combo from the cached manifest for the selected channel.</summary>
+    public void ApplyVersionFilter(bool selectLatest, bool forceSelection = false)
+    {
+        if (_manifest is null)
+        {
+            return;
+        }
+
+        var channel = SelectedVersionChannel.Channel;
+        var matching = DownCraft.Core.Meta.VersionChannels.Filter(_manifest.Versions, channel)
+            .Select(version => version.Id)
+            .ToList();
+
+        Versions.Clear();
+        foreach (var id in matching)
+        {
+            Versions.Add(id);
+        }
+
+        VersionsCountText = matching.Count == 0
+            ? $"没有{SelectedVersionChannel.Name}版本"
+            : $"共 {matching.Count} 个{SelectedVersionChannel.Name}";
+
+        var keep = !forceSelection && !selectLatest &&
+                   !string.IsNullOrWhiteSpace(SelectedVersion) &&
+                   matching.Contains(SelectedVersion!, StringComparer.OrdinalIgnoreCase);
+        if (!keep)
+        {
+            SelectedVersion = DownCraft.Core.Meta.VersionChannels.Latest(_manifest, channel) ?? Versions.FirstOrDefault();
         }
     }
 
@@ -325,6 +530,171 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             SelectedLoaderVersion = LatestLoaderVersionLabel;
             AppendLog(LogLevel.Warning, $"无法查询 {SelectedLoader.Name} 版本列表（{ex.Message}），将使用最新稳定版", "Loader");
         }
+    }
+
+    /// <summary>Detects every JVM on this machine and refreshes the Java picker.</summary>
+    public async Task RefreshJavaAsync()
+    {
+        var generation = ++_javaScanGeneration;
+        IsJavaScanBusy = true;
+        try
+        {
+            var reporter = new UiReporter(this);
+            var scanner = new JavaScanner(Path.Combine(GameDirectory, "runtime"));
+            var found = await scanner
+                .ScanAsync(8, extraJavaPaths: _launcherJavaPaths, reporter: reporter)
+                .ConfigureAwait(true);
+
+            if (generation != _javaScanGeneration)
+            {
+                return;
+            }
+
+            _detectedJava = found
+                .OrderByDescending(java => java.MajorVersion)
+                .ThenBy(java => java.Path, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            RebuildJavaOptions();
+            UpdateJavaHint();
+
+            JavaSummaryText = _detectedJava.Count == 0
+                ? "未检测到本机 Java（安装 Forge/NeoForge 时可自动下载 Mojang 运行时）"
+                : $"检测到 {_detectedJava.Count} 个 Java：" +
+                  string.Join("、", _detectedJava.Select(java => $"Java {java.MajorVersion}（{(java.IsBundled ? "内置" : "系统")}）"));
+            AppendLog(LogLevel.Info, JavaSummaryText, "Java");
+        }
+        catch (Exception ex)
+        {
+            AppendLog(LogLevel.Warning, "检测 Java 失败：" + ex.Message, "Java");
+        }
+        finally
+        {
+            if (generation == _javaScanGeneration)
+            {
+                IsJavaScanBusy = false;
+            }
+        }
+    }
+
+    /// <summary>Reads launcher configs (read-only) and fills the suggested directory list.</summary>
+    public async Task ScanLaunchersAsync()
+    {
+        if (IsLauncherScanBusy)
+        {
+            return;
+        }
+
+        IsLauncherScanBusy = true;
+        LauncherHintText = "正在只读扫描本机启动器…";
+        try
+        {
+            var scan = await new LauncherDetector().DetectAsync().ConfigureAwait(true);
+            _launcherJavaPaths = scan.JavaPaths.ToList();
+
+            LauncherDirectories.Clear();
+            foreach (var directory in scan.GameDirectories)
+            {
+                var prefix = directory.Exists ? string.Empty : "[将新建] ";
+                LauncherDirectories.Add(new LauncherDirectoryOption(
+                    $"{prefix}{directory.Path} · {directory.LauncherName}",
+                    directory.Path,
+                    directory.Note,
+                    directory.Recommended));
+            }
+
+            OnPropertyChanged(nameof(HasLauncherSuggestions));
+            SelectedLauncherDirectory = LauncherDirectories.FirstOrDefault(option => option.Recommended)
+                ?? LauncherDirectories.FirstOrDefault();
+            OnPropertyChanged(nameof(SelectedLauncherNote));
+
+            LauncherHintText = scan.Launchers.Count == 0
+                ? "没有检测到已知启动器，可手动「浏览…」选择目录。"
+                : $"检测到 {string.Join("、", scan.Launchers.Select(launcher => launcher.DisplayName).Distinct())}；" +
+                  $"从下方选择一个目录，或继续使用当前目录。";
+
+            foreach (var launcher in scan.Launchers)
+            {
+                AppendLog(LogLevel.Info, $"启动器 {launcher.DisplayName}：{launcher.ExecutablePath ?? launcher.DataDirectory ?? launcher.Evidence}", "启动器");
+            }
+
+            foreach (var note in scan.Notes.Take(5))
+            {
+                AppendLog(LogLevel.Debug, note, "启动器");
+            }
+
+            await RefreshJavaAsync().ConfigureAwait(true);
+        }
+        catch (Exception ex)
+        {
+            LauncherHintText = "扫描启动器失败：" + ex.Message;
+            AppendLog(LogLevel.Warning, LauncherHintText, "启动器");
+        }
+        finally
+        {
+            IsLauncherScanBusy = false;
+        }
+    }
+
+    /// <summary>Switches the install directory to the picked launcher suggestion.</summary>
+    public void ApplyLauncherDirectory()
+    {
+        var option = SelectedLauncherDirectory;
+        if (option is null || string.IsNullOrWhiteSpace(option.Path))
+        {
+            AppendLog(LogLevel.Warning, "请先在列表中选择一个建议目录。", "启动器");
+            return;
+        }
+
+        GameDirectory = option.Path;
+        AppendLog(LogLevel.Info, $"安装目录已切换为 {option.Path}", "启动器");
+    }
+
+    /// <summary>Stores a user-picked <c>java.exe</c> and selects the custom java option.</summary>
+    public void SetCustomJavaPath(string javaPath)
+    {
+        if (string.IsNullOrWhiteSpace(javaPath))
+        {
+            return;
+        }
+
+        _customJavaPath = javaPath;
+        var custom = new JavaOption($"自定义：{javaPath}", null, IsAuto: false, IsCustom: true);
+        var existing = JavaOptions.FirstOrDefault(option => option.IsCustom);
+        var index = existing is null ? JavaOptions.Count : JavaOptions.IndexOf(existing);
+        if (existing is not null)
+        {
+            JavaOptions[index] = custom;
+        }
+        else
+        {
+            JavaOptions.Add(custom);
+        }
+
+        SelectedJavaOption = custom;
+        UpdateJavaHint();
+    }
+
+    /// <summary>Resolves the java.exe the installer should use, applying the auto-selection rules.</summary>
+    public string? ResolveJavaPath()
+    {
+        var option = SelectedJavaOption;
+        if (option is null)
+        {
+            return null;
+        }
+
+        if (option.IsCustom)
+        {
+            return string.IsNullOrWhiteSpace(_customJavaPath) ? null : _customJavaPath;
+        }
+
+        if (option.Installation is { } installation)
+        {
+            return installation.Path;
+        }
+
+        var required = _requiredJavaMajor ?? 8;
+        return JavaScanner.SelectBest(_detectedJava, required)?.Path;
     }
 
     /// <summary>Runs install (or verify) in the background and mirrors progress into the UI.</summary>
@@ -426,12 +796,15 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         }
     }
 
-    /// <summary>Releases the cancellation source when the window closes.</summary>
+    /// <summary>Releases the cancellation sources when the window closes.</summary>
     public void Dispose()
     {
         _cancellation?.Cancel();
         _cancellation?.Dispose();
         _cancellation = null;
+        _versionMetaCancellation?.Cancel();
+        _versionMetaCancellation?.Dispose();
+        _versionMetaCancellation = null;
     }
 
     /// <summary>Called by <see cref="UiReporter"/>; safe from any thread.</summary>
@@ -494,6 +867,7 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         }
 
         var mode = SelectedSourceMode;
+        var needsJava = SelectedLoader.Kind != LoaderKind.Vanilla;
         return new InstallOptions
         {
             GameDir = GameDirectory,
@@ -506,8 +880,9 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
             PreferSourcePriority = mode.PreferPriority,
             ProbeSources = mode.Probe && !verifyOnly,
             CreateLauncherProfile = WriteLauncherProfile && !verifyOnly,
-            EnsureJava = AutoJava && !verifyOnly && SelectedLoader.Kind != LoaderKind.Vanilla,
+            EnsureJava = AutoJava && !verifyOnly && needsJava,
             VerifyOnly = verifyOnly,
+            JavaPath = ResolveJavaPath(),
         };
     }
 
@@ -559,7 +934,260 @@ public sealed class MainViewModel : INotifyPropertyChanged, IDisposable
         }
     }
 
-    private static string PhaseText(InstallPhase phase) => phase switch    {
+    private void RebuildJavaOptions()
+    {
+        // The ComboBox must keep its selection while detection results change, so the collection is
+        // updated in place instead of being cleared: auto stays at index 0, the custom entry stays
+        // last, and detected JVMs are inserted/removed in between.
+        var selected = _selectedJavaOption;
+        var selectedPath = selected?.Installation?.Path;
+
+        for (var i = JavaOptions.Count - 2; i >= 1; i--)
+        {
+            var option = JavaOptions[i];
+            if (option.Installation is not { } installation)
+            {
+                continue;
+            }
+
+            var stillDetected = _detectedJava.Any(java =>
+                string.Equals(java.Path, installation.Path, StringComparison.OrdinalIgnoreCase));
+            if (stillDetected)
+            {
+                continue;
+            }
+
+            if (ReferenceEquals(_selectedJavaOption, option))
+            {
+                SetJavaSelection(JavaOptions[0]);
+            }
+
+            JavaOptions.RemoveAt(i);
+        }
+
+        foreach (var java in _detectedJava)
+        {
+            var exists = JavaOptions.Any(option =>
+                option.Installation is { } installation &&
+                string.Equals(installation.Path, java.Path, StringComparison.OrdinalIgnoreCase));
+            if (exists)
+            {
+                continue;
+            }
+
+            var insertAt = JavaOptions.Count(option => !option.IsCustom);
+            JavaOptions.Insert(insertAt, new JavaOption(FormatJava(java), java, IsAuto: false, IsCustom: false));
+        }
+
+        var custom = JavaOptions.FirstOrDefault(option => option.IsCustom);
+        if (custom is not null && JavaOptions.IndexOf(custom) != JavaOptions.Count - 1)
+        {
+            JavaOptions.Move(JavaOptions.IndexOf(custom), JavaOptions.Count - 1);
+        }
+
+        if (selectedPath is not null && custom is not null && !ReferenceEquals(_selectedJavaOption, custom))
+        {
+            var match = JavaOptions.FirstOrDefault(option =>
+                option.Installation is { } installation &&
+                string.Equals(installation.Path, selectedPath, StringComparison.OrdinalIgnoreCase));
+            SetJavaSelection(match ?? JavaOptions[0]);
+        }
+        else if (_selectedJavaOption is null)
+        {
+            SetJavaSelection(JavaOptions[0]);
+        }
+    }
+
+    /// <summary>
+    /// Selects a Java option, re-raising the change notification even when the value is unchanged
+    /// (the ComboBox needs it after its item containers have been regenerated).
+    /// </summary>
+    private void SetJavaSelection(JavaOption option)
+    {
+        if (ReferenceEquals(_selectedJavaOption, option))
+        {
+            OnPropertyChanged(nameof(SelectedJavaOption));
+            return;
+        }
+
+        SelectedJavaOption = option;
+    }
+
+    private static string FormatJava(JavaInstallation java)
+    {
+        string label;
+        try
+        {
+            var binDirectory = Path.GetDirectoryName(java.Path);
+            var root = binDirectory is null ? null : Path.GetDirectoryName(binDirectory);
+            label = string.IsNullOrEmpty(root) ? java.Path : Path.GetFileName(root);
+        }
+        catch (ArgumentException)
+        {
+            label = java.Path;
+        }
+
+        return $"Java {java.MajorVersion}（{(java.IsBundled ? "内置" : "系统")}）· {label}";
+    }
+
+    private void UpdateJavaHint()
+    {
+        var required = _requiredJavaMajor;
+        var needsJava = SelectedLoader.Kind != LoaderKind.Vanilla;
+        var parts = new List<string>();
+
+        if (required is not null)
+        {
+            parts.Add($"Minecraft {SelectedVersion} 需要 Java {required}+。");
+        }
+        else if (!string.IsNullOrWhiteSpace(SelectedVersion))
+        {
+            parts.Add("正在读取该版本需要的 Java 版本…");
+        }
+
+        var option = SelectedJavaOption;
+        if (option is null || option.IsAuto)
+        {
+            var best = JavaScanner.SelectBest(_detectedJava, required ?? 8);
+            if (best is null)
+            {
+                parts.Add(required is null
+                    ? "未找到可用的 Java。"
+                    : $"未找到 Java {required}+，" + (needsJava
+                        ? (AutoJava ? "安装时会自动下载 Mojang 运行时。" : "请勾选自动下载或手动指定 java.exe。")
+                        : "原版安装不需要 Java，安装 Forge/NeoForge 时才需要。"));
+            }
+            else
+            {
+                parts.Add(required is not null && best.MajorVersion < required
+                    ? $"自动选择 {FormatJava(best)}（低于要求，可能影响安装）。"
+                    : $"自动选择 {FormatJava(best)}。");
+            }
+        }
+        else if (option.IsCustom)
+        {
+            parts.Add(string.IsNullOrWhiteSpace(_customJavaPath)
+                ? "尚未选择自定义 java.exe。"
+                : $"将使用 {_customJavaPath}");
+        }
+        else if (option.Installation is { } installation)
+        {
+            if (required is not null && installation.MajorVersion < required)
+            {
+                parts.Add($"当前选择 Java {installation.MajorVersion} 低于要求，Forge/NeoForge 安装器可能失败。");
+            }
+            else if (required is not null)
+            {
+                parts.Add($"当前选择 Java {installation.MajorVersion}，满足要求。");
+            }
+            else
+            {
+                parts.Add($"当前选择 Java {installation.MajorVersion}。");
+            }
+        }
+
+        if (!needsJava)
+        {
+            parts.Add("（原版安装不运行 Java；安装 Forge/NeoForge 时才使用）");
+        }
+
+        JavaHintText = string.Join(string.Empty, parts);
+    }
+
+    private void ScheduleVersionMetaRefresh()
+    {
+        _versionMetaCancellation?.Cancel();
+        _versionMetaCancellation?.Dispose();
+        _versionMetaCancellation = null;
+
+        var version = SelectedVersion?.Trim();
+        if (string.IsNullOrWhiteSpace(version))
+        {
+            _requiredJavaMajor = null;
+            UpdateJavaHint();
+            return;
+        }
+
+        var cts = new CancellationTokenSource();
+        _versionMetaCancellation = cts;
+        _ = FetchVersionMetaAsync(version, cts);
+    }
+
+    private async Task FetchVersionMetaAsync(string version, CancellationTokenSource cts)
+    {
+        try
+        {
+            await Task.Delay(350, cts.Token).ConfigureAwait(true);
+            var meta = await _catalog
+                .GetVersionMetaAsync(version, reporter: new UiReporter(this), cancellationToken: cts.Token)
+                .ConfigureAwait(true);
+            if (cts.Token.IsCancellationRequested)
+            {
+                return;
+            }
+
+            if (meta is null)
+            {
+                _requiredJavaMajor = null;
+                AppendLog(LogLevel.Debug, $"{version} 不在官方版本清单中（可能已手动安装），无法判断 Java 需求", "版本");
+            }
+            else
+            {
+                _requiredJavaMajor = JavaScanner.RequiredMajor(meta);
+                AppendLog(LogLevel.Debug, $"{version} 要求 Java {_requiredJavaMajor}+", "版本");
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex)
+        {
+            if (!cts.Token.IsCancellationRequested)
+            {
+                _requiredJavaMajor = null;
+                AppendLog(LogLevel.Debug, $"无法获取 {version} 的 Java 需求：{ex.Message}", "版本");
+            }
+        }
+        finally
+        {
+            if (!cts.Token.IsCancellationRequested)
+            {
+                UpdateJavaHint();
+            }
+        }
+    }
+
+    private void ScheduleJavaRescan()
+    {
+        if (!_initialized)
+        {
+            return;
+        }
+
+        var generation = ++_javaScanGeneration;
+        _ = RescanJavaAfterDelayAsync(generation);
+    }
+
+    private async Task RescanJavaAfterDelayAsync(int generation)
+    {
+        try
+        {
+            await Task.Delay(800).ConfigureAwait(true);
+            if (generation != _javaScanGeneration || !_initialized)
+            {
+                return;
+            }
+
+            await RefreshJavaAsync().ConfigureAwait(true);
+        }
+        catch (Exception ex)
+        {
+            AppendLog(LogLevel.Debug, "刷新 Java 列表失败：" + ex.Message, "Java");
+        }
+    }
+
+    private static string PhaseText(InstallPhase phase) => phase switch
+    {
         InstallPhase.ResolvingSources => "正在测速下载源…",
         InstallPhase.ReadingManifest => "正在读取版本信息…",
         InstallPhase.DownloadingClient => "正在下载客户端…",
